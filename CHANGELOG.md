@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.4.12] — 2026-12-13
+
+### Fixed
+- Packages installed for the current user only (e.g. Deno, FFmpeg for yt-dlp) failed to upgrade because winget refuses them from an Administrator process; they are now retried automatically without administrator rights
+- Stale "updates" for registry-only entries with an unreadable version, such as `Python 3.14.11` offered `3.14.10`, are no longer listed
+- A failing package now logs a hint explaining why when winget reports it is no longer installed
+
+---
+
 ## [1.4.11] — 2026-11-15
 
 ### Fixed

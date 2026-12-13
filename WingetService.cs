@@ -162,6 +162,139 @@ namespace frm_winget_upgrade
             return exitCode;
         }
 
+        // winget refuses user-scope packages from an elevated process. The command is started with
+        // the desktop shell's (non-elevated) token of the same user; its output goes through a temp
+        // file that is tailed here, because that launch cannot hand back streams or an exit code.
+        private static int RunDeElevated(string arguments, Action<string> onLine, CancellationToken cancellationToken)
+        {
+            string dir      = Path.Combine(Path.GetTempPath(), "wm_" + Guid.NewGuid().ToString("N"));
+            string script   = Path.Combine(dir, "run.cmd");
+            string outFile  = Path.Combine(dir, "out.txt");
+            string codeFile = Path.Combine(dir, "code.txt");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                File.WriteAllText(script,
+                    "@echo off\r\nchcp 65001 >nul\r\n" +
+                    $"\"{Exe}\" {arguments} > \"{outFile}\" 2>&1\r\n" +
+                    $"echo %errorlevel% > \"{codeFile}\"\r\n", new UTF8Encoding(false));
+
+                if (!StartWithShellToken($"cmd.exe /c \"\"{script}\"\""))
+                {
+                    onLine("Could not start winget without administrator rights (no desktop shell found).");
+                    return 1;
+                }
+
+                long pos = 0;
+                while (true)
+                {
+                    bool done = File.Exists(codeFile);
+                    pos = ReadNewLines(outFile, pos, onLine);
+                    if (done) break;
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        KillByName("winget.exe");
+                        throw new OperationCanceledException(cancellationToken);
+                    }
+                    Thread.Sleep(250);
+                }
+
+                string text = File.ReadAllText(codeFile).Trim();
+                return int.TryParse(text, out int code) ? code : 1;
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private struct StartupInfoW
+        {
+            public int cb; public string lpReserved, lpDesktop, lpTitle;
+            public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+            public short wShowWindow, cbReserved2;
+            public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct ProcessInformation
+        {
+            public IntPtr hProcess, hThread;
+            public int dwProcessId, dwThreadId;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
+        [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetWindowThreadProcessId(IntPtr hWnd, out int pid);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool DuplicateTokenEx(IntPtr token, int access, IntPtr attrs, int impersonationLevel, int tokenType, out IntPtr newToken);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern bool CreateProcessWithTokenW(IntPtr token, int logonFlags, string app, string cmdLine, int flags,
+                                                           IntPtr env, string dir, ref StartupInfoW si, out ProcessInformation pi);
+
+        // Starts a hidden process with the token of the (non-elevated) desktop shell.
+        private static bool StartWithShellToken(string commandLine)
+        {
+            IntPtr hProc = IntPtr.Zero, hTok = IntPtr.Zero, hDup = IntPtr.Zero;
+            try
+            {
+                GetWindowThreadProcessId(GetShellWindow(), out int shellPid);
+                if (shellPid == 0) return false;
+                hProc = OpenProcess(0x1000 /* QUERY_LIMITED_INFORMATION */, false, shellPid);
+                if (hProc == IntPtr.Zero || !OpenProcessToken(hProc, 0x2 /* DUPLICATE */, out hTok)) return false;
+                if (!DuplicateTokenEx(hTok, 0x02000000 /* MAXIMUM_ALLOWED */, IntPtr.Zero, 2, 1 /* primary */, out hDup)) return false;
+
+                var si = new StartupInfoW { cb = System.Runtime.InteropServices.Marshal.SizeOf(typeof(StartupInfoW)), dwFlags = 1 /* USESHOWWINDOW */, wShowWindow = 0 };
+                if (!CreateProcessWithTokenW(hDup, 0, null, commandLine, 0x08000000 /* NO_WINDOW */, IntPtr.Zero, null, ref si, out var pi))
+                    return false;
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+                return true;
+            }
+            finally
+            {
+                if (hDup  != IntPtr.Zero) CloseHandle(hDup);
+                if (hTok  != IntPtr.Zero) CloseHandle(hTok);
+                if (hProc != IntPtr.Zero) CloseHandle(hProc);
+            }
+        }
+
+        private static long ReadNewLines(string path, long position, Action<string> onLine)
+        {
+            if (!File.Exists(path)) return position;
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (fs.Length <= position) return position;
+                    fs.Seek(position, SeekOrigin.Begin);
+                    var buf = new byte[fs.Length - position];
+                    int n = fs.Read(buf, 0, buf.Length);
+                    string chunk = Encoding.UTF8.GetString(buf, 0, n);
+                    int lastBreak = chunk.LastIndexOfAny(new[] { '\n', '\r' });
+                    if (lastBreak < 0) return position;
+                    foreach (var line in chunk.Substring(0, lastBreak + 1).Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        onLine(line);
+                    return position + Encoding.UTF8.GetByteCount(chunk.Substring(0, lastBreak + 1));
+                }
+            }
+            catch (IOException) { return position; }
+        }
+
+        private static void KillByName(string imageName)
+        {
+            try
+            {
+                using (var kill = Process.Start(new ProcessStartInfo("taskkill.exe", $"/IM {imageName} /T /F")
+                       { UseShellExecute = false, CreateNoWindow = true }))
+                    kill?.WaitForExit(5000);
+            }
+            catch { }
+        }
+
         // Kills winget and the installer it launched, so a cancelled upgrade leaves nothing behind.
         private static void KillProcessTree(int pid)
         {
@@ -256,10 +389,33 @@ namespace frm_winget_upgrade
 
             updates.RemoveAll(p => ExcludedPackages.IsExcluded(p.Id));
 
+            foreach (var ghost in updates.Where(IsStaleGhostUpdate).ToList())
+            {
+                FailedUpgrades.Remove(ghost.Id);
+                updates.Remove(ghost);
+            }
+
             foreach (var pkg in updates)
                 pkg.Track = VersionLockedId.IsMatch(pkg.Id) ? "Version-locked" : string.Empty;
 
             return updates;
+        }
+
+        private static readonly Regex VersionToken = new Regex(@"\d+(\.\d+)+", RegexOptions.Compiled);
+
+        // A registry-only entry whose version winget cannot read ("< 3.14.0") while its own name
+        // already carries a version at least as new as the offered one (e.g. "Python 3.14.11" vs
+        // 3.14.10, managed by the Python Install Manager): not a real update, and winget cannot
+        // upgrade it ("No installed package found").
+        private static bool IsStaleGhostUpdate(WingetPackage p)
+        {
+            string installed = p.InstalledVersion?.Trim() ?? string.Empty;
+            if (!installed.StartsWith("<") && !installed.StartsWith(">")) return false;
+
+            var m = VersionToken.Match(p.Name ?? string.Empty);
+            return m.Success && Version.TryParse(m.Value, out var named) &&
+                   Version.TryParse(VersionToken.Match(p.AvailableVersion ?? string.Empty).Value, out var offered) &&
+                   named >= offered;
         }
 
         private const string VcRedistAioId = "abbodi1406.vcredist";
@@ -707,7 +863,11 @@ namespace frm_winget_upgrade
         // winget won't touch a user-scope package from an elevated process, and Winget Manager
         // always runs elevated — surface that instead of leaving a bare "failed".
         private static readonly Regex UserScopeElevatedError = new Regex(
-            "user scope cannot be .* when running with administrator", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            "user scope cannot be .* when running with administrator|not permitted from an administrator context .*user scope",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex NoInstalledPackageError = new Regex(
+            "No installed package found matching input criteria", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         // Set when an installer returned 3010 (success, restart needed); cleared by the caller
         // at the start of a session via ResetRebootFlag().
@@ -882,6 +1042,7 @@ namespace frm_winget_upgrade
                 bool textIndicatesFailure = false;
                 bool ambiguousVersions    = false;
                 bool rebootRequired       = false;
+                bool userScopeElevated    = false;
 
                 Action<string> onLine = line =>
                 {
@@ -903,10 +1064,11 @@ namespace frm_winget_upgrade
                         if (AppRestartNeeded.IsMatch(cleaned))      _appRestartNeeded = true;
                     }
 
-                    if (UserScopeElevatedError.IsMatch(cleaned))
-                        progress?.Report("Hint: this package is installed for the current user only. " +
-                                         "winget refuses to change it from an Administrator process — " +
-                                         "run the same winget command from a normal (non-admin) terminal.");
+                    if (UserScopeElevatedError.IsMatch(cleaned)) userScopeElevated = true;
+                    if (NoInstalledPackageError.IsMatch(cleaned))
+                        progress?.Report("Hint: winget no longer sees this package as installed (for example Python " +
+                                         "managed by the Python Install Manager). It cannot be upgraded here — " +
+                                         "exclude it in Settings to stop it showing up.");
 
                     progress?.Report(cleaned);
                 };
@@ -921,6 +1083,12 @@ namespace frm_winget_upgrade
                     try
                     {
                         exitCode = RunProcess(arguments, onLine, cancellationToken, timeoutMs: 0);
+                        if (exitCode != 0 && userScopeElevated)
+                        {
+                            progress?.Report("Installed for the current user only — retrying without administrator rights…");
+                            lock (gate) textIndicatesFailure = false;
+                            exitCode = RunDeElevated(arguments, onLine, cancellationToken);
+                        }
                     }
                     catch (OperationCanceledException)
                     {
