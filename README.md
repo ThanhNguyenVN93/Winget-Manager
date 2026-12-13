@@ -7,7 +7,7 @@ A modern, single-file Windows desktop GUI for **Windows Package Manager (winget)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Release](https://img.shields.io/github/v/release/ThanhNguyenVN93/Winget-Manager)
 
-**Latest: v1.4.8** — Visual C++ Redistributable AIO is no longer offered again after it has been installed. v1.4.7 added a Cancel button, VC++ AIO installs, automatic handling of Store/MSIX apps that need a restart, and fixes for hangs during large installs (e.g. Visual Studio). See the [CHANGELOG](CHANGELOG.md) for the full history.
+**Latest: v1.4.12** — Packages installed for the current user only (e.g. Deno, FFmpeg) now upgrade even though the app runs as Administrator, and stale updates such as `Python 3.14.11` offered `3.14.10` are hidden. v1.4.11 cleaned up the release-notes dialog, v1.4.10 added *What's new* after updating, and v1.4.9 removes old CapCut folders after an upgrade. See the [CHANGELOG](CHANGELOG.md) for the full history.
 
 ---
 
@@ -42,6 +42,7 @@ A modern, single-file Windows desktop GUI for **Windows Package Manager (winget)
 | **Long installs** | Installers that work silently for a long time (e.g. Visual Studio) log *Still running… N min elapsed* every 2 minutes, so a slow install isn't mistaken for a frozen app |
 | **Store / MSIX apps** | Apps that need a restart to finish updating (e.g. Windows Terminal) are retried after their background shell-extension host is stopped. If the update still can't apply, the row shows *↻ Close app to finish* |
 | **Visual C++ Redistributable AIO** | Offers [abbodi1406's VC++ AIO](https://github.com/abbodi1406/vcredist) (every runtime from 2005 to the latest) when it isn't installed, and offers newer AIO releases afterwards |
+| **User-scope packages** | winget refuses per-user packages from an Administrator process, so those upgrades are retried automatically with your normal (non-elevated) rights; machine-wide packages still run as admin |
 | **Failed Upgrades** | Failed packages stay listed after a rescan. Right-click → *Select all failed* retries them together, and the update log opens automatically when anything fails |
 | **Pin Management** | Right-click → *Remove version pin*, *Show pinned packages*, *Select version-locked too* |
 | **Start with Windows** | Optional logon start in the system tray (Scheduled Task, falling back to a Run key if that fails). It checks for updates silently and shows a balloon tip when updates are found |
@@ -55,7 +56,7 @@ A modern, single-file Windows desktop GUI for **Windows Package Manager (winget)
 | **Settings** | Toggle silent mode, force-install, auto-accept agreements, beta versions and *Start with Windows*; manage excluded apps; reset winget sources; open or clear the logs. Choices are saved in `%AppData%\WingetManager\settings.ini` |
 | **PATH Repair** | After upgrading winget "portable" packages, user PATH entries that still point at the old version folder are moved to the new one |
 | **Single EXE** | All UI libraries (Guna UI2, Guna Charts) are embedded — nothing to install alongside the binary |
-| **Always Admin** | App manifest requests administrator elevation at launch so winget operations never fail silently |
+| **Always Admin** | App manifest requests administrator elevation at launch so winget operations never fail silently; per-user packages are retried without elevation |
 
 ---
 
