@@ -707,7 +707,8 @@ namespace frm_winget_upgrade
         // winget won't touch a user-scope package from an elevated process, and Winget Manager
         // always runs elevated — surface that instead of leaving a bare "failed".
         private static readonly Regex UserScopeElevatedError = new Regex(
-            "user scope cannot be .* when running with administrator", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            "user scope cannot be .* when running with administrator|not permitted from an administrator context .*user scope",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         // Set when an installer returned 3010 (success, restart needed); cleared by the caller
         // at the start of a session via ResetRebootFlag().
