@@ -83,18 +83,25 @@ namespace frm_winget_upgrade
 
         private static bool IsRunning(string appsDir)
         {
-            foreach (var p in Process.GetProcesses())
+            var procs = Process.GetProcesses();
+            try
             {
-                try
+                foreach (var p in procs)
                 {
-                    if (p.ProcessName.StartsWith("CapCut", StringComparison.OrdinalIgnoreCase)) return true;
-                    string exe = p.MainModule?.FileName;
-                    if (exe != null && exe.StartsWith(appsDir + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+                    try
+                    {
+                        if (p.ProcessName.StartsWith("CapCut", StringComparison.OrdinalIgnoreCase)) return true;
+                        string exe = p.MainModule?.FileName;
+                        if (exe != null && exe.StartsWith(appsDir + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+                    }
+                    catch { }
                 }
-                catch { }
-                finally { p.Dispose(); }
+                return false;
             }
-            return false;
+            finally
+            {
+                foreach (var p in procs) p.Dispose();
+            }
         }
 
         private static double GetSizeMB(DirectoryInfo dir)

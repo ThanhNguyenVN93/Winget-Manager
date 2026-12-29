@@ -128,11 +128,11 @@ namespace frm_winget_upgrade
             var  proc     = new Process { StartInfo = psi };
             var  outDone  = new ManualResetEventSlim();
             var  errDone  = new ManualResetEventSlim();
-            bool finished = false;
+            int  finished = 0;
 
-            // Not disposed on purpose: a leaked pipe can still raise these after we return.
-            proc.OutputDataReceived += (s, e) => { if (e.Data == null) outDone.Set(); else if (!finished) onLine(e.Data); };
-            proc.ErrorDataReceived  += (s, e) => { if (e.Data == null) errDone.Set(); else if (!finished) onLine(e.Data); };
+            // Not disposed on purpose if not drained: a leaked pipe can still raise these after we return.
+            proc.OutputDataReceived += (s, e) => { if (e.Data == null) outDone.Set(); else if (Volatile.Read(ref finished) == 0) onLine(e.Data); };
+            proc.ErrorDataReceived  += (s, e) => { if (e.Data == null) errDone.Set(); else if (Volatile.Read(ref finished) == 0) onLine(e.Data); };
 
             proc.Start();
             proc.BeginOutputReadLine();
@@ -143,22 +143,39 @@ namespace frm_winget_upgrade
             {
                 if (cancellationToken.IsCancellationRequested)
                 {
-                    finished = true;
+                    Volatile.Write(ref finished, 1);
                     KillProcessTree(proc.Id);
+                    if (outDone.Wait(500) & errDone.Wait(500))
+                    {
+                        outDone.Dispose();
+                        errDone.Dispose();
+                        proc.Dispose();
+                    }
                     throw new OperationCanceledException(cancellationToken);
                 }
                 if (timeoutMs > 0 && elapsed.ElapsedMilliseconds > timeoutMs)
                 {
-                    finished = true;
+                    Volatile.Write(ref finished, 1);
                     KillProcessTree(proc.Id);
+                    if (outDone.Wait(500) & errDone.Wait(500))
+                    {
+                        outDone.Dispose();
+                        errDone.Dispose();
+                        proc.Dispose();
+                    }
                     throw new TimeoutException();
                 }
             }
 
             bool drained = outDone.Wait(2000) & errDone.Wait(2000);
-            finished = true;
+            Volatile.Write(ref finished, 1);
             int exitCode = proc.ExitCode;
-            if (drained) proc.Dispose();
+            if (drained)
+            {
+                outDone.Dispose();
+                errDone.Dispose();
+                proc.Dispose();
+            }
             return exitCode;
         }
 
@@ -476,8 +493,11 @@ namespace frm_winget_upgrade
 
         private static bool IsNewerVersion(string candidate, string current) =>
             Version.TryParse(candidate, out var a) && Version.TryParse(current, out var b)
-                ? a > b
+                ? NormalizeVersion(a) > NormalizeVersion(b)
                 : !string.Equals(candidate, current, StringComparison.OrdinalIgnoreCase);
+
+        private static Version NormalizeVersion(Version v) =>
+            new Version(v.Major, v.Minor, Math.Max(v.Build, 0), Math.Max(v.Revision, 0));
 
         // The bulk "upgrade" scan silently drops a package when winget's own name-matching
         // finds several candidates for it (e.g. multiple "qBittorrent" listings in the source) —
@@ -653,8 +673,8 @@ namespace frm_winget_upgrade
                 if (string.IsNullOrWhiteSpace(idTrimmed)) continue;
 
                 // A long app name can bleed into the ID column span. Real winget IDs never
-                // contain spaces, so take the last space-delimited token when this happens.
-                if (idTrimmed.IndexOf(' ') >= 0)
+                // contain spaces (except ARP\... registry keys), so take the last space-delimited token when this happens.
+                if (idTrimmed.IndexOf(' ') >= 0 && !idTrimmed.StartsWith("ARP\\", StringComparison.OrdinalIgnoreCase))
                     idTrimmed = idTrimmed.Split(' ')[idTrimmed.Split(' ').Length - 1];
 
                 if (string.IsNullOrWhiteSpace(idTrimmed)) continue;
@@ -871,8 +891,9 @@ namespace frm_winget_upgrade
 
         // Set when an installer returned 3010 (success, restart needed); cleared by the caller
         // at the start of a session via ResetRebootFlag().
-        public bool RebootRequired { get; private set; }
-        public void ResetRebootFlag() => RebootRequired = false;
+        private volatile bool _rebootRequired;
+        public bool RebootRequired => _rebootRequired;
+        public void ResetRebootFlag() => _rebootRequired = false;
 
         // Running Store/MSIX apps (e.g. Windows Terminal) are staged by winget, which reports
         // success but keeps the old version until the app is closed — so the next scan still lists
@@ -880,7 +901,6 @@ namespace frm_winget_upgrade
         private static readonly Regex AppRestartNeeded = new Regex(
             "Restart the application to complete the upgrade", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        private bool _appRestartNeeded;
         public HashSet<string> PendingAppRestartIds { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // ── Upgrade ───────────────────────────────────────────────────────────
@@ -907,22 +927,20 @@ namespace frm_winget_upgrade
             if (AppSettings.ForceInstall)     args.Append(" --force");
             if (AppSettings.AcceptAgreements) args.Append(" --accept-package-agreements --accept-source-agreements");
 
-            _appRestartNeeded = false;
-            var (ok, ambiguous) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
+            var (ok, ambiguous, appRestartNeeded) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
             if (!ok && ambiguous && !string.IsNullOrWhiteSpace(installedVersion))
             {
                 progress?.Report($"Multiple installed versions matched — retrying with --version \"{installedVersion}\"…");
                 args.Append($" --version \"{installedVersion}\"");
-                (ok, _) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
+                (ok, _, appRestartNeeded) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
             }
 
-            if (ok && _appRestartNeeded && ReleaseStalePackageHosts(packageId, progress) > 0)
+            if (ok && appRestartNeeded && ReleaseStalePackageHosts(packageId, progress) > 0)
             {
-                _appRestartNeeded = false;
-                (ok, _) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
+                (ok, _, appRestartNeeded) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
             }
 
-            if (ok && _appRestartNeeded) PendingAppRestartIds.Add(packageId);
+            if (ok && appRestartNeeded) PendingAppRestartIds.Add(packageId);
             else if (ok) PendingAppRestartIds.Remove(packageId);
 
             if (ok && string.Equals(packageId, VcRedistAioId, StringComparison.OrdinalIgnoreCase))
@@ -997,12 +1015,12 @@ namespace frm_winget_upgrade
             if (AppSettings.ForceInstall)     args.Append(" --force");
             if (AppSettings.AcceptAgreements) args.Append(" --accept-source-agreements");
 
-            var (ok, ambiguous) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
+            var (ok, ambiguous, _) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
             if (ok || !ambiguous || string.IsNullOrWhiteSpace(installedVersion)) return ok;
 
             progress?.Report($"Multiple installed versions matched — retrying with --version \"{installedVersion}\"…");
             args.Append($" --version \"{installedVersion}\"");
-            var (retryOk, _) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
+            var (retryOk, _, _) = await RunWingetOperationAsync(args.ToString(), cancellationToken, progress);
             return retryOk;
         }
 
@@ -1017,8 +1035,8 @@ namespace frm_winget_upgrade
                                                 CancellationToken cancellationToken = default,
                                                 IProgress<string> progress = null)
         {
-            var (ok, _) = await RunWingetOperationAsync(
-                $"pin remove --id \"{packageId}\" --accept-source-agreements", cancellationToken, progress);
+            var (ok, _, _) = await RunWingetOperationAsync(
+                $"pin remove --id \"{ToQuery(packageId)}\" --accept-source-agreements", cancellationToken, progress);
             return ok;
         }
 
@@ -1027,13 +1045,13 @@ namespace frm_winget_upgrade
         public async Task<bool> ResetSourcesAsync(CancellationToken cancellationToken = default,
                                                    IProgress<string> progress = null)
         {
-            var (ok, _) = await RunWingetOperationAsync("source reset --force --accept-source-agreements", cancellationToken, progress);
+            var (ok, _, _) = await RunWingetOperationAsync("source reset --force --accept-source-agreements", cancellationToken, progress);
             return ok;
         }
 
         // ── Shared streamed operation runner ──────────────────────────────────
 
-        private async Task<(bool Success, bool AmbiguousVersions)> RunWingetOperationAsync(
+        private async Task<(bool Success, bool AmbiguousVersions, bool AppRestartNeeded)> RunWingetOperationAsync(
             string arguments, CancellationToken cancellationToken, IProgress<string> progress)
         {
             return await Task.Run(() =>
@@ -1043,6 +1061,7 @@ namespace frm_winget_upgrade
                 bool ambiguousVersions    = false;
                 bool rebootRequired       = false;
                 bool userScopeElevated    = false;
+                bool appRestartNeeded     = false;
 
                 Action<string> onLine = line =>
                 {
@@ -1061,7 +1080,7 @@ namespace frm_winget_upgrade
                             textIndicatesFailure = true;
 
                         if (MultipleVersionsError.IsMatch(cleaned)) ambiguousVersions = true;
-                        if (AppRestartNeeded.IsMatch(cleaned))      _appRestartNeeded = true;
+                        if (AppRestartNeeded.IsMatch(cleaned))      appRestartNeeded  = true;
                     }
 
                     if (UserScopeElevatedError.IsMatch(cleaned)) userScopeElevated = true;
@@ -1093,12 +1112,12 @@ namespace frm_winget_upgrade
                     catch (OperationCanceledException)
                     {
                         progress?.Report("Cancelled — winget and its installer were stopped.");
-                        return (false, false);
+                        return (false, false, false);
                     }
                     catch (Exception ex)
                     {
                         progress?.Report($"[ERROR] {ex.Message}");
-                        return (false, false);
+                        return (false, false, false);
                     }
 
                     lock (gate)
@@ -1108,10 +1127,10 @@ namespace frm_winget_upgrade
                                        (rebootRequired || exitCode == 0 || exitCode == 3010);
                         if (success && (rebootRequired || exitCode == 3010))
                         {
-                            RebootRequired = true;
+                            _rebootRequired = true;
                             progress?.Report("Installed — a restart is required to finish.");
                         }
-                        return (success, ambiguousVersions);
+                        return (success, ambiguousVersions, appRestartNeeded);
                     }
                 }
             });

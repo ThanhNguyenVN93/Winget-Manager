@@ -84,9 +84,11 @@ namespace frm_winget_upgrade
 
         private static byte[] ReadAll(Stream stream)
         {
-            var buf = new byte[stream.Length];
-            stream.Read(buf, 0, buf.Length);
-            return buf;
+            using (var ms = new MemoryStream())
+            {
+                stream.CopyTo(ms);
+                return ms.ToArray();
+            }
         }
 
         private static void OpenUrl(string url)

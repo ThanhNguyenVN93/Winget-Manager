@@ -62,7 +62,7 @@ namespace frm_winget_upgrade
         {
             // Windows 10 1903 = 10.0.18362 | Windows 11 = 10.0.22000+
             var v = Environment.OSVersion.Version;
-            return v.Major == 10 && v.Build >= 18362;
+            return v.Major > 10 || (v.Major == 10 && v.Build >= 18362);
         }
 
         private static Assembly ResolveEmbeddedAssembly(object sender, ResolveEventArgs args)
@@ -73,9 +73,11 @@ namespace frm_winget_upgrade
                                         .GetManifestResourceStream(resourceName))
             {
                 if (stream == null) return null;
-                var bytes = new byte[stream.Length];
-                stream.Read(bytes, 0, bytes.Length);
-                return Assembly.Load(bytes);
+                using (var ms = new System.IO.MemoryStream())
+                {
+                    stream.CopyTo(ms);
+                    return Assembly.Load(ms.ToArray());
+                }
             }
         }
 

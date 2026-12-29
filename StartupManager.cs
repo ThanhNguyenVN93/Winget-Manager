@@ -17,7 +17,9 @@ namespace frm_winget_upgrade
 
         public static void Enable()
         {
-            string exePath = Process.GetCurrentProcess().MainModule.FileName;
+            string exePath;
+            using (var cur = Process.GetCurrentProcess())
+                exePath = cur.MainModule.FileName;
             if (!TryCreateTask(exePath)) WriteRunKey(exePath);
         }
 
@@ -62,6 +64,9 @@ namespace frm_winget_upgrade
             };
             using (var p = Process.Start(psi))
             {
+                if (p == null) return -1;
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
                 p.WaitForExit();
                 return p.ExitCode;
             }

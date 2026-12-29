@@ -22,26 +22,26 @@ namespace frm_winget_upgrade
 
         public static bool ForceInstall
         {
-            get => _forceInstall;
-            set { _forceInstall = value; Save(); }
+            get { lock (Gate) return _forceInstall; }
+            set { lock (Gate) { _forceInstall = value; Save(); } }
         }
 
         public static bool SilentMode
         {
-            get => _silentMode;
-            set { _silentMode = value; Save(); }
+            get { lock (Gate) return _silentMode; }
+            set { lock (Gate) { _silentMode = value; Save(); } }
         }
 
         public static bool AcceptAgreements
         {
-            get => _acceptAgreements;
-            set { _acceptAgreements = value; Save(); }
+            get { lock (Gate) return _acceptAgreements; }
+            set { lock (Gate) { _acceptAgreements = value; Save(); } }
         }
 
         public static bool IncludeBetaVersions
         {
-            get => _includeBetaVersions;
-            set { _includeBetaVersions = value; Save(); }
+            get { lock (Gate) return _includeBetaVersions; }
+            set { lock (Gate) { _includeBetaVersions = value; Save(); } }
         }
 
         private static void Load()
@@ -69,21 +69,18 @@ namespace frm_winget_upgrade
 
         private static void Save()
         {
-            lock (Gate)
+            try
             {
-                try
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                File.WriteAllLines(FilePath, new[]
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
-                    File.WriteAllLines(FilePath, new[]
-                    {
-                        $"{nameof(ForceInstall)}={_forceInstall}",
-                        $"{nameof(SilentMode)}={_silentMode}",
-                        $"{nameof(AcceptAgreements)}={_acceptAgreements}",
-                        $"{nameof(IncludeBetaVersions)}={_includeBetaVersions}"
-                    });
-                }
-                catch { }
+                    $"{nameof(ForceInstall)}={_forceInstall}",
+                    $"{nameof(SilentMode)}={_silentMode}",
+                    $"{nameof(AcceptAgreements)}={_acceptAgreements}",
+                    $"{nameof(IncludeBetaVersions)}={_includeBetaVersions}"
+                });
             }
+            catch { }
         }
     }
 }

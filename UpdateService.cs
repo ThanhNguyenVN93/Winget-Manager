@@ -34,6 +34,7 @@ namespace frm_winget_upgrade
         public async Task<UpdateInfo> CheckForUpdateAsync()
         {
             var data = await GetReleaseAsync("latest");
+            if (data == null) return null;
 
             string tagName = data.TryGetValue("tag_name", out var tag) ? tag as string : null;
             if (string.IsNullOrWhiteSpace(tagName)) return null;
@@ -56,8 +57,8 @@ namespace frm_winget_upgrade
 
         public async Task<string> GetReleaseNotesAsync(Version version)
         {
-            var data = await GetReleaseAsync($"tags/v{version.ToString(3)}");
-            return data.TryGetValue("body", out var body) ? body as string : null;
+            var data = await GetReleaseAsync($"tags/v{NormalizeVersion(version).ToString(3)}");
+            return data != null && data.TryGetValue("body", out var body) ? body as string : null;
         }
 
         private static async Task<Dictionary<string, object>> GetReleaseAsync(string path)
@@ -79,14 +80,20 @@ namespace frm_winget_upgrade
             if (!release.TryGetValue("assets", out var assetsObj) || !(assetsObj is ArrayList assets))
                 return null;
 
+            string fallback = null;
             foreach (var item in assets)
             {
                 if (!(item is Dictionary<string, object> asset)) continue;
                 string name = asset.TryGetValue("name", out var n) ? n as string : null;
-                if (name != null && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    return asset.TryGetValue("browser_download_url", out var u) ? u as string : null;
+                if (name == null || !name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+
+                string url = asset.TryGetValue("browser_download_url", out var u) ? u as string : null;
+                if (string.Equals(name, "WingetManager.exe", StringComparison.OrdinalIgnoreCase))
+                    return url;
+                if (fallback == null && name.IndexOf("setup", StringComparison.OrdinalIgnoreCase) < 0)
+                    fallback = url;
             }
-            return null;
+            return fallback;
         }
 
         // AssemblyVersion often omits Build/Revision (e.g. "1.0.0" → Revision = -1),
@@ -108,7 +115,9 @@ namespace frm_winget_upgrade
             }
 
             string scriptPath = Path.Combine(Path.GetTempPath(), "WingetManager_update.bat");
-            int    pid        = Process.GetCurrentProcess().Id;
+            int    pid;
+            using (var cur = Process.GetCurrentProcess())
+                pid = cur.Id;
 
             // Waits for this process to exit (a running EXE can't be overwritten in place),
             // then swaps the file and relaunches — ping is used as a console-free sleep.

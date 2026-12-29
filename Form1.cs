@@ -33,6 +33,8 @@ namespace frm_winget_upgrade
         private const int LOG_MAX_LINES  = 1000;
         private const int LOG_KEEP_LINES = 500;
 
+        private static readonly Font StatusCellFont = new Font("Segoe UI", 8.5F, FontStyle.Bold);
+
         private readonly WingetService       _service       = new WingetService();
         private readonly UpdateService       _updateService = new UpdateService();
         private          List<WingetPackage> _allPackages = new List<WingetPackage>();
@@ -42,6 +44,7 @@ namespace frm_winget_upgrade
         private          CancellationTokenSource _cts;
         private          CancellationTokenSource _viewLoadCts;
         private          CancellationTokenSource _scanCts;
+        private          long                _controlLockOpId;
         private          HashSet<string>     _busyTargetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private          Panel              _settingsPanel;
         private          string              _activeView = "Dashboard";
@@ -188,6 +191,15 @@ namespace frm_winget_upgrade
                 }
             }
 
+            _scanCts?.Cancel();
+            _scanCts?.Dispose();
+            _scanCts = null;
+            _viewLoadCts?.Cancel();
+            _viewLoadCts?.Dispose();
+            _viewLoadCts = null;
+            _resizeDebounce.Dispose();
+            _searchDebounce.Dispose();
+            _elapsedTimer.Dispose();
             _trayIcon?.Dispose();
         }
 
@@ -562,6 +574,7 @@ namespace frm_winget_upgrade
 
             string id   = packagesGrid.Rows[rowIndex].Cells[COL_ID].Value?.ToString();
             string name = packagesGrid.Rows[rowIndex].Cells[COL_NAME].Value?.ToString();
+            if (string.IsNullOrWhiteSpace(id)) return;
             AddLogEntry($"Fetching release notes for {name}…", ThemeColors.InfoBlue);
 
             ReleaseNotes notes;
@@ -639,8 +652,10 @@ namespace frm_winget_upgrade
         // Scans use their own token: switching tabs must not abort a scan in progress.
         private async Task RestartScanAsync()
         {
-            _scanCts?.Cancel();
+            var oldCts = _scanCts;
             _scanCts = new CancellationTokenSource();
+            oldCts?.Cancel();
+            oldCts?.Dispose();
             await ScanForUpdatesAsync(_scanCts.Token);
         }
 
@@ -716,6 +731,7 @@ namespace frm_winget_upgrade
 
         private async Task ScanForUpdatesAsync(CancellationToken ct = default)
         {
+            long opId = ++_controlLockOpId;
             SetControlsEnabled(false);
             _updatePackages = new List<WingetPackage>();
             if (IsUpdatesView)
@@ -763,7 +779,7 @@ namespace frm_winget_upgrade
             }
             finally
             {
-                SetControlsEnabled(true);
+                if (opId == _controlLockOpId) SetControlsEnabled(true);
             }
         }
 
@@ -845,6 +861,7 @@ namespace frm_winget_upgrade
         private async Task LoadInstalledPackagesAsync(CancellationToken ct = default)
         {
             string viewAtStart = _activeView;
+            long opId = ++_controlLockOpId;
 
             SetControlsEnabled(false);
             SetActionEnabled(false);
@@ -882,7 +899,7 @@ namespace frm_winget_upgrade
             }
             finally
             {
-                SetControlsEnabled(true);
+                if (opId == _controlLockOpId) SetControlsEnabled(true);
             }
         }
 
@@ -959,7 +976,7 @@ namespace frm_winget_upgrade
             cell.Value           = text;
             cell.Style.BackColor = back;
             cell.Style.ForeColor = fore;
-            cell.Style.Font      = new Font("Segoe UI", 8.5F, FontStyle.Bold);
+            cell.Style.Font      = StatusCellFont;
         }
 
         private void SetPackageStatus(int rowIndex, string packageId, string statusText, Color back, Color fore)
@@ -1007,7 +1024,7 @@ namespace frm_winget_upgrade
         // bulk upgrade doesn't silently bump a track the user pinned to — they can still be
         // ticked individually. Only the Updates view has a Track column to check.
         private bool IsVersionLockedRow(DataGridViewRow row) =>
-            _activeView == "Available Updates" &&
+            IsUpdatesView &&
             !string.IsNullOrEmpty(row.Cells[COL_TRACK].Value?.ToString());
 
         // ── Search / filter ───────────────────────────────────────────────────
@@ -1148,7 +1165,7 @@ namespace frm_winget_upgrade
 
             FinishBulkOperation("upgrade", succeeded, failed, wasCancelled, targets.Count);
 
-            if (!wasCancelled && succeeded > 0)
+            if (!wasCancelled && succeeded > 0 && !IsDisposed)
                 await RestartScanAsync();
         }
 
@@ -1327,6 +1344,7 @@ namespace frm_winget_upgrade
             Task.Run(() => WriteToLogFile(formatted, logPath));
             logOutput.BeginInvoke(new Action(() =>
             {
+                if (logOutput.IsDisposed) return;
                 logOutput.SelectionStart  = logOutput.TextLength;
                 logOutput.SelectionLength = 0;
                 logOutput.SelectionColor  = ThemeColors.SecondaryText;
@@ -1383,7 +1401,7 @@ namespace frm_winget_upgrade
             cell.Value           = text;
             cell.Style.BackColor = back;
             cell.Style.ForeColor = fore;
-            cell.Style.Font      = new Font("Segoe UI", 8.5F, FontStyle.Bold);
+            cell.Style.Font      = StatusCellFont;
         }
 
         // ── UI-state helpers ──────────────────────────────────────────────────
@@ -1394,7 +1412,6 @@ namespace frm_winget_upgrade
             if (this.InvokeRequired) { this.Invoke(new Action(() => SetControlsEnabled(enabled))); return; }
             // A view load started by tab switching must not unlock controls mid upgrade/uninstall.
             if (enabled && _isBusy) return;
-            if (!enabled && _elapsedTimer.Enabled) return;
             btnCheckUpdates.Enabled = enabled;
             btnRefresh.Enabled      = enabled;
             searchBox.Enabled       = enabled;
@@ -1405,9 +1422,12 @@ namespace frm_winget_upgrade
             // with SetControlsEnabled(false)/(true) — one place to drive the elapsed clock.
             if (!enabled)
             {
-                _elapsedStartedAt = DateTime.Now;
-                lblElapsed.Text   = "00:00";
-                _elapsedTimer.Start();
+                if (!_elapsedTimer.Enabled)
+                {
+                    _elapsedStartedAt = DateTime.Now;
+                    lblElapsed.Text   = "00:00";
+                    _elapsedTimer.Start();
+                }
             }
             else
             {
@@ -1546,7 +1566,10 @@ namespace frm_winget_upgrade
                 InitializeUpdatesGrid();
                 _allPackages = _updatePackages;
                 if (_allPackages.Count > 0)
+                {
                     PopulateGrid(_allPackages);
+                    if (!string.IsNullOrWhiteSpace(searchBox.Text)) ApplySearchFilter();
+                }
                 SetActionEnabled(_allPackages.Any(
                     p => p.CurrentStatus.StartsWith("⬆") || p.CurrentStatus.Contains("Failed")));
             }
